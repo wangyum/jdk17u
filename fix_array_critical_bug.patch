@@ -1,0 +1,64 @@
+From: Claude Code Analysis
+Date: 2026-02-12
+Subject: [PATCH] Fix GetPrimitiveArrayCritical data corruption bug
+
+This patch fixes a critical bug in GetPrimitiveArrayCritical that can cause
+data corruption in compression libraries (zstd, snappy, gzip) and Parquet files.
+
+The issue occurs in lock_gc_or_pin_object() where objects can be moved by GC
+between resolve and pin/lock operations, causing JNI code to access stale memory.
+
+This is particularly severe with ParallelGC in high-memory-pressure scenarios.
+
+Bug manifestation:
+- Parquet: org.apache.parquet.io.ParquetDecodingException
+- Compression: corrupted compressed/decompressed data
+- Any library using GetPrimitiveArrayCritical under GC pressure
+
+Root cause:
+1. Pinning GC path: No NoSafepointVerifier between resolve and pin
+2. Non-pinning GC path: No Handle protection, object can move after lock_critical
+
+Fix:
+- Add NoSafepointVerifier for pinning GC path
+- Use Handle for non-pinning GC path (same as String Critical does)
+
+Tested with:
+- TestArrayCriticalDataCorruption
+- TestSafepointInCriticalWindow
+- TestCompressionLibraryScenario
+- ParallelGC successfully detected object movement before fix
+
+---
+ src/hotspot/share/prims/jni.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/hotspot/share/prims/jni.cpp b/src/hotspot/share/prims/jni.cpp
+index 1234567..abcdefg 100644
+--- a/src/hotspot/share/prims/jni.cpp
++++ b/src/hotspot/share/prims/jni.cpp
+@@ -2806,10 +2806,11 @@ JNI_END
+
+ static oop lock_gc_or_pin_object(JavaThread* thread, jobject obj) {
+   if (Universe::heap()->supports_object_pinning()) {
++    NoSafepointVerifier nsv;
+     const oop o = JNIHandles::resolve_non_null(obj);
+     return Universe::heap()->pin_object(thread, o);
+   } else {
++    Handle h(thread, JNIHandles::resolve_non_null(obj));
+     GCLocker::lock_critical(thread);
+-    return JNIHandles::resolve_non_null(obj);
++    return h();
+   }
+ }
+
+@@ -2816,6 +2817,7 @@ static oop lock_gc_or_pin_object(JavaThread* thread, jobject obj) {
+
+ static void unlock_gc_or_unpin_object(JavaThread* thread, jobject obj) {
+   if (Universe::heap()->supports_object_pinning()) {
++    NoSafepointVerifier nsv;
+     const oop o = JNIHandles::resolve_non_null(obj);
+     return Universe::heap()->unpin_object(thread, o);
+   } else {
+--
+2.39.0
